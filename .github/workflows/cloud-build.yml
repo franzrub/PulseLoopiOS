@@ -1,29 +1,39 @@
-name: Cloud build (unsigned)
+name: Cloud build
 
-# Checks that the app compiles on GitHub's Macs. No signing, no secrets.
-# The archive step is the same as upstream's release-ipa.yml.
+# Push to `cloud-build`: compiles the personalised app and checks it. No secrets.
+# Push a tag `tf-*`: does the same, then signs it and uploads it to TestFlight.
+# Tag uploads need the secrets APPLE_TEAM_ID, ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_P8.
 
 on:
   push:
     branches: [cloud-build]
+    tags: ['tf-*']
 
 permissions:
   contents: read
 
 concurrency:
-  group: cloud-build
+  group: cloud-build-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
     runs-on: macos-15
     timeout-minutes: 45
+    env:
+      ARCHIVE: build/PulseLoop.xcarchive
+      APP: build/PulseLoop.xcarchive/Products/Applications/PulseLoop.app
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          persist-credentials: false
       - uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1
         with:
           xcode-version: '26.3'
-      - run: xcodebuild -version
+
+      - name: Use our identifiers
+        run: bash cloud/personalize.sh
+
       - name: Archive (unsigned)
         run: |
           xcodebuild archive \
@@ -32,14 +42,60 @@ jobs:
             -configuration Release \
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
-            -archivePath build/PulseLoop.xcarchive \
+            -archivePath "$ARCHIVE" \
+            CURRENT_PROJECT_VERSION=${{ github.run_number }} \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
             ONLY_ACTIVE_ARCH=NO
-      - name: Check the app exists
+
+      # The export step reads the permissions (Health, App Group) from the
+      # archived binaries, and an unsigned build does not carry them.
+      - name: Embed permissions
         run: |
-          APP=build/PulseLoop.xcarchive/Products/Applications/PulseLoop.app
-          test -d "$APP"
-          du -sh "$APP"
-          ls "$APP/PlugIns"
+          for x in PulseLoopLiveActivityExtension PulseLoopWidgetsExtension; do
+            codesign -f -s - --entitlements "$x.entitlements" "$APP/PlugIns/$x.appex"
+          done
+          codesign -f -s - --entitlements PulseLoop/PulseLoop.entitlements "$APP"
+
+      - name: Check the result
+        run: |
+          set -euo pipefail
+          id() { /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$1/Info.plist"; }
+          test "$(id "$APP")" = com.franzrub.pulseloop
+          test "$(id "$APP/PlugIns/PulseLoopLiveActivityExtension.appex")" = com.franzrub.pulseloop.PulseLoopLiveActivity
+          test "$(id "$APP/PlugIns/PulseLoopWidgetsExtension.appex")" = com.franzrub.pulseloop.PulseLoopWidgets
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Info.plist")" = "${{ github.run_number }}"
+          codesign -d --entitlements - --xml "$APP" > app.plist
+          plutil -p app.plist
+          grep -q com.apple.developer.healthkit app.plist
+          for b in "$APP" "$APP"/PlugIns/*.appex; do
+            codesign -d --entitlements - --xml "$b" | grep -q group.com.franzrub.pulseloop
+          done
+          codesign --verify --deep --strict "$APP"
+          echo "All checks passed"
+
+      - name: Sign and upload to TestFlight
+        if: startsWith(github.ref, 'refs/tags/tf-')
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          set -euo pipefail
+          for v in APPLE_TEAM_ID ASC_KEY_ID ASC_ISSUER_ID ASC_KEY_P8; do
+            [ -n "${!v}" ] || { echo "::error::Missing secret $v"; exit 1; }
+          done
+          KEY="$RUNNER_TEMP/asc.p8"
+          trap 'rm -f "$KEY"' EXIT
+          (umask 077; printf '%s\n' "$ASC_KEY_P8" > "$KEY")
+          plutil -replace teamID -string "$APPLE_TEAM_ID" cloud/ExportOptions.plist
+          xcodebuild -exportArchive \
+            -archivePath "$ARCHIVE" \
+            -exportOptionsPlist cloud/ExportOptions.plist \
+            -exportPath build/export \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$KEY" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID"
